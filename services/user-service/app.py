@@ -90,8 +90,12 @@ def health_check():
         # Проверяем подключение к Redis
         redis_client.ping()
         
+        # Получаем версию сервиса
+        service_version = os.getenv('SERVICE_VERSION', 'v1')
+        
         return jsonify({
             'status': 'healthy',
+            'version': service_version,
             'timestamp': datetime.utcnow().isoformat(),
             'database': 'connected',
             'redis': 'connected'

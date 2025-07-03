@@ -83,6 +83,8 @@ services:
     depends_on:
       - api-gateway
       - device-service
+      - device-service-2
+      - device-service-3
       - analytics-service
       - user-service
     networks:
@@ -122,6 +124,40 @@ services:
     networks:
       - iot_network
 
+  # Второй экземпляр сервиса устройств для балансировки нагрузки
+  device-service-2:
+    build:
+      context: ./services/device-service
+      dockerfile: Dockerfile
+    container_name: iot_device_service_2
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
+      - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+    depends_on:
+      - redis
+      - postgres-master
+      - rabbitmq
+    networks:
+      - iot_network
+
+  # Третий экземпляр сервиса устройств для балансировки нагрузки
+  device-service-3:
+    build:
+      context: ./services/device-service
+      dockerfile: Dockerfile
+    container_name: iot_device_service_3
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
+      - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+    depends_on:
+      - redis
+      - postgres-master
+      - rabbitmq
+    networks:
+      - iot_network
+
   # Сервис аналитики
   analytics-service:
     build:
@@ -149,6 +185,24 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
       - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+    depends_on:
+      - redis
+      - postgres-master
+      - rabbitmq
+    networks:
+      - iot_network
+
+  # Вторая версия сервиса пользователей для канареечного развертывания
+  user-service-v2:
+    build:
+      context: ./services/user-service
+      dockerfile: Dockerfile
+    container_name: iot_user_service_v2
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
+      - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+      - SERVICE_VERSION=v2
     depends_on:
       - redis
       - postgres-master
@@ -252,6 +306,24 @@ services:
       - HTTP_PASS=admin
     volumes:
       - ./dns/dnsmasq.conf:/etc/dnsmasq.conf
+    networks:
+      - iot_network
+
+  # cAdvisor для сбора метрик контейнеров
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.47.2
+    container_name: iot_cadvisor
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    privileged: true
+    devices:
+      - /dev/kmsg
     networks:
       - iot_network
 

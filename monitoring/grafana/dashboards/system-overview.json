@@ -1,0 +1,108 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": "-- Grafana --",
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "gnetId": null,
+  "graphTooltip": 0,
+  "links": [],
+  "panels": [
+    {
+      "title": "System Overview",
+      "type": "text",
+      "description": "Basic overview of the system health",
+      "options": {
+        "content": "# System Monitoring Dashboard\nThis dashboard provides a high-level overview of the system's health, including container status, CPU, and memory usage.",
+        "mode": "markdown"
+      },
+      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "title": "Container Health",
+      "type": "stat",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum(up)",
+          "legendFormat": "Running"
+        },
+        {
+          "expr": "count(up)",
+          "legendFormat": "Total"
+        }
+      ],
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 4 },
+      "options": {
+        "reduceOptions": {
+          "calcs": [ "last" ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "auto"
+      }
+    },
+    {
+      "title": "CPU Usage by Container",
+      "type": "gauge",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum(rate(container_cpu_usage_seconds_total{name=~\"iot_.*\"}[5m])) by (name)",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 4 },
+      "options": {
+        "reduceOptions": {
+          "calcs": [ "last" ],
+          "fields": "",
+          "values": false
+        },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      }
+    },
+    {
+      "title": "Memory Usage by Container",
+      "type": "barchart",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum(container_memory_usage_bytes{name=~\"iot_.*\"}) by (name)",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 4 },
+      "options": {
+        "orientation": "horizontal",
+        "textMode": "auto"
+      }
+    }
+  ],
+  "schemaVersion": 36,
+  "style": "dark",
+  "tags": [],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "System Overview Dashboard",
+  "uid": "system-overview",
+  "version": 1
+} 
