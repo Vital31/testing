@@ -9,8 +9,10 @@ from datetime import datetime, timedelta
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 import structlog
 import os
+import threading
 from celery import Celery
 from sqlalchemy import text
+import paho.mqtt.client as mqtt
 
 # Настройка логирования
 structlog.configure(
@@ -48,12 +50,88 @@ redis_client = redis.Redis.from_url(os.getenv('REDIS_URL', 'redis://localhost:63
 
 # Celery для асинхронных задач
 celery_app = Celery('device_service', broker=os.getenv('RABBITMQ_URL', 'amqp://iot_user:iot_password@localhost:5672/'))
+celery_app.conf.task_default_queue = 'iot.telemetry'
+
+# MQTT конфигурация
+MQTT_ENABLED = os.getenv('ENABLE_MQTT_LISTENER', 'true').lower() == 'true'
+MQTT_BROKER_HOST = os.getenv('MQTT_BROKER_HOST', 'localhost')
+MQTT_BROKER_PORT = int(os.getenv('MQTT_BROKER_PORT', '1883'))
+MQTT_TOPIC = os.getenv('MQTT_TOPIC', 'iot/devices/+/telemetry')
+MQTT_USERNAME = os.getenv('MQTT_USERNAME')
+MQTT_PASSWORD = os.getenv('MQTT_PASSWORD')
+MQTT_RECONNECT_DELAY = int(os.getenv('MQTT_RECONNECT_DELAY', '5'))
 
 # Метрики Prometheus
 DEVICE_CREATED = Counter('device_created_total', 'Total devices created')
 DEVICE_UPDATED = Counter('device_updated_total', 'Total devices updated')
 DEVICE_DELETED = Counter('device_deleted_total', 'Total devices deleted')
 REQUEST_LATENCY = Histogram('device_request_duration_seconds', 'Device service request latency')
+
+
+def extract_device_id_from_topic(topic: str) -> str | None:
+    """Извлекает идентификатор устройства из MQTT топика."""
+    if not topic:
+        return None
+
+    parts = topic.split('/')
+    try:
+        idx = parts.index('devices')
+        return parts[idx + 1] if len(parts) > idx + 1 else None
+    except ValueError:
+        return None
+
+
+def on_mqtt_connect(client, userdata, flags, rc):
+    if rc == 0:
+        logger.info("Connected to MQTT broker", host=MQTT_BROKER_HOST, port=MQTT_BROKER_PORT)
+        client.subscribe(MQTT_TOPIC)
+    else:
+        logger.error("Failed to connect to MQTT broker", return_code=rc)
+
+
+def on_mqtt_message(client, userdata, message):
+    try:
+        payload = message.payload.decode('utf-8')
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        logger.warning("Received invalid JSON from MQTT", topic=message.topic)
+        return
+
+    device_id = data.get('device_id') or extract_device_id_from_topic(message.topic)
+
+    if not device_id:
+        logger.warning("MQTT message missing device identifier", topic=message.topic)
+        return
+
+    logger.info("MQTT telemetry received", topic=message.topic, device_id=device_id)
+    process_device_data.delay(device_id, data)
+
+
+def start_mqtt_listener():
+    client = mqtt.Client()
+
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+
+    client.on_connect = on_mqtt_connect
+    client.on_message = on_mqtt_message
+
+    def _connect_and_listen():
+        while True:
+            try:
+                client.connect(MQTT_BROKER_HOST, MQTT_BROKER_PORT, keepalive=60)
+                client.loop_forever()
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.error("MQTT connection error", error=str(exc))
+                time.sleep(MQTT_RECONNECT_DELAY)
+
+    thread = threading.Thread(target=_connect_and_listen, daemon=True)
+    thread.start()
+    return client
+
+
+# Глобальный клиент MQTT для возможности управления в тестах
+mqtt_client = None
 
 # Модели данных
 class Device(db.Model):
@@ -111,51 +189,55 @@ def process_device_data(device_id, data):
     """Асинхронная обработка данных устройства"""
     try:
         logger.info("Processing device data", device_id=device_id, data=data)
-        
-        # Здесь может быть сложная логика обработки данных
-        # Например, агрегация, фильтрация, анализ аномалий
-        
-        # Сохраняем данные в базу
-        device_data = DeviceData(
-            device_id=device_id,
-            data_type=data.get('type'),
-            value=data.get('value'),
-            unit=data.get('unit'),
-            quality=data.get('quality', 1.0)
-        )
-        
-        db.session.add(device_data)
-        db.session.commit()
-        
-        # Обновляем время последнего контакта устройства
-        device = Device.query.get(device_id)
-        if device:
-            device.last_seen = datetime.utcnow()
+
+        with app.app_context():
+            # Здесь может быть сложная логика обработки данных
+            # Например, агрегация, фильтрация, анализ аномалий
+
+            # Сохраняем данные в базу
+            device_data = DeviceData(
+                device_id=device_id,
+                data_type=data.get('type'),
+                value=data.get('value'),
+                unit=data.get('unit'),
+                quality=data.get('quality', 1.0)
+            )
+
+            db.session.add(device_data)
             db.session.commit()
-        
+
+            # Обновляем время последнего контакта устройства
+            device = Device.query.get(device_id)
+            if device:
+                device.last_seen = datetime.utcnow()
+                db.session.commit()
+
         logger.info("Device data processed successfully", device_id=device_id)
-        
+
     except Exception as e:
         logger.error("Failed to process device data", device_id=device_id, error=str(e))
-        db.session.rollback()
+        with app.app_context():
+            db.session.rollback()
 
 @celery_app.task
 def check_device_health():
     """Проверка здоровья устройств"""
     try:
-        # Находим устройства, которые не отправляли данные более часа
-        threshold = datetime.utcnow() - timedelta(hours=1)
-        offline_devices = Device.query.filter(Device.last_seen < threshold).all()
-        
-        for device in offline_devices:
-            device.status = 'offline'
-            logger.warning("Device marked as offline", device_id=device.id, last_seen=device.last_seen)
-        
-        db.session.commit()
-        
+        with app.app_context():
+            # Находим устройства, которые не отправляли данные более часа
+            threshold = datetime.utcnow() - timedelta(hours=1)
+            offline_devices = Device.query.filter(Device.last_seen < threshold).all()
+
+            for device in offline_devices:
+                device.status = 'offline'
+                logger.warning("Device marked as offline", device_id=device.id, last_seen=device.last_seen)
+
+            db.session.commit()
+
     except Exception as e:
         logger.error("Failed to check device health", error=str(e))
-        db.session.rollback()
+        with app.app_context():
+            db.session.rollback()
 
 # API эндпоинты
 @app.route('/health')
@@ -414,7 +496,11 @@ def metrics():
     return generate_latest(), 200, {'Content-Type': CONTENT_TYPE_LATEST}
 
 if __name__ == '__main__':
+    if MQTT_ENABLED:
+        logger.info("Starting MQTT listener", broker=MQTT_BROKER_HOST, port=MQTT_BROKER_PORT, topic=MQTT_TOPIC)
+        mqtt_client = start_mqtt_listener()
+
     with app.app_context():
         db.create_all()
-    
-    app.run(host='0.0.0.0', port=5000, debug=False) 
+
+    app.run(host='0.0.0.0', port=5000, debug=False)

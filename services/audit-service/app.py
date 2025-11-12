@@ -41,6 +41,7 @@ db = SQLAlchemy(app)
 
 # Celery для асинхронных задач
 celery_app = Celery('audit_service', broker=os.getenv('RABBITMQ_URL', 'amqp://iot_user:iot_password@localhost:5672/'))
+celery_app.conf.task_default_queue = 'iot.audit'
 
 # Метрики Prometheus
 EVENT_RECORDED = Counter('event_recorded_total', 'Total events recorded', ['event_type'])
@@ -79,28 +80,30 @@ def process_audit_event(event_data):
     """Асинхронная обработка события аудита"""
     try:
         logger.info("Processing audit event", event_data=event_data)
-        
-        event = AuditEvent(
-            event_type=event_data.get('event_type'),
-            entity_type=event_data.get('entity_type'),
-            entity_id=event_data.get('entity_id'),
-            user_id=event_data.get('user_id'),
-            data=event_data.get('data'),
-            ip_address=event_data.get('ip_address'),
-            user_agent=event_data.get('user_agent')
-        )
-        
-        db.session.add(event)
-        db.session.commit()
-        
-        # Обновляем метрики
-        EVENT_RECORDED.labels(event_type=event_data.get('event_type')).inc()
-        
-        logger.info("Audit event processed successfully", event_id=event.id)
-        
+
+        with app.app_context():
+            event = AuditEvent(
+                event_type=event_data.get('event_type'),
+                entity_type=event_data.get('entity_type'),
+                entity_id=event_data.get('entity_id'),
+                user_id=event_data.get('user_id'),
+                data=event_data.get('data'),
+                ip_address=event_data.get('ip_address'),
+                user_agent=event_data.get('user_agent')
+            )
+
+            db.session.add(event)
+            db.session.commit()
+
+            # Обновляем метрики
+            EVENT_RECORDED.labels(event_type=event_data.get('event_type')).inc()
+
+            logger.info("Audit event processed successfully", event_id=event.id)
+
     except Exception as e:
         logger.error("Failed to process audit event", error=str(e))
-        db.session.rollback()
+        with app.app_context():
+            db.session.rollback()
 
 # API эндпоинты
 @app.route('/health')
@@ -194,16 +197,70 @@ def get_entity_events(entity_type, entity_id):
             AuditEvent.entity_type == entity_type,
             AuditEvent.entity_id == entity_id
         ).order_by(AuditEvent.timestamp.desc()).all()
-        
+
         return jsonify({
             'entity_type': entity_type,
             'entity_id': entity_id,
             'events': [event.to_dict() for event in events],
             'count': len(events)
         }), 200
-        
+
     except Exception as e:
         logger.error("Failed to get entity events", entity_type=entity_type, entity_id=entity_id, error=str(e))
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/events/replay/<entity_type>/<entity_id>', methods=['GET'])
+def replay_entity_state(entity_type, entity_id):
+    """Восстановить состояние сущности на основе событий."""
+    start_time = time.time()
+
+    try:
+        events = AuditEvent.query.filter(
+            AuditEvent.entity_type == entity_type,
+            AuditEvent.entity_id == entity_id
+        ).order_by(AuditEvent.timestamp.asc()).all()
+
+        if not events:
+            return jsonify({
+                'entity_type': entity_type,
+                'entity_id': entity_id,
+                'state': {},
+                'replayed_events': 0
+            }), 404
+
+        state = {}
+        timeline = []
+
+        for event in events:
+            payload = event.data or {}
+
+            if isinstance(payload, dict):
+                if 'after' in payload and isinstance(payload['after'], dict):
+                    state.update(payload['after'])
+                elif 'changes' in payload and isinstance(payload['changes'], dict):
+                    state.update(payload['changes'])
+                else:
+                    state.update(payload)
+
+            timeline.append({
+                'event_type': event.event_type,
+                'timestamp': event.timestamp.isoformat() if event.timestamp else None,
+                'data': payload
+            })
+
+        REQUEST_LATENCY.observe(time.time() - start_time)
+
+        return jsonify({
+            'entity_type': entity_type,
+            'entity_id': entity_id,
+            'state': state,
+            'timeline': timeline,
+            'replayed_events': len(events)
+        }), 200
+
+    except Exception as e:
+        logger.error("Failed to replay entity state", entity_type=entity_type, entity_id=entity_id, error=str(e))
         return jsonify({'error': 'Internal server error'}), 500
 
 @app.route('/reconstruct/<entity_type>/<entity_id>', methods=['GET'])

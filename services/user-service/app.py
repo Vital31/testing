@@ -10,6 +10,7 @@ from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_
 import structlog
 import os
 from celery import Celery
+import requests
 
 # Настройка логирования
 structlog.configure(
@@ -46,6 +47,31 @@ redis_client = redis.Redis.from_url(os.getenv('REDIS_URL', 'redis://localhost:63
 
 # Celery для асинхронных задач
 celery_app = Celery('user_service', broker=os.getenv('RABBITMQ_URL', 'amqp://iot_user:iot_password@localhost:5672/'))
+celery_app.conf.task_default_queue = 'iot.user'
+
+AUDIT_SERVICE_URL = os.getenv('AUDIT_SERVICE_URL', 'http://audit-service:5000')
+SERVICE_VERSION = os.getenv('SERVICE_VERSION', 'v1')
+
+
+def _actor_from_request() -> str:
+    """Получить идентификатор инициатора действия."""
+    return request.headers.get('X-User-Id', 'system')
+
+
+def send_audit_event(event_type: str, entity_id: str, payload: dict):
+    """Отправить событие в сервис аудита."""
+    event = {
+        'event_type': event_type,
+        'entity_type': 'user',
+        'entity_id': entity_id,
+        'user_id': _actor_from_request(),
+        'data': payload,
+    }
+
+    try:
+        requests.post(f"{AUDIT_SERVICE_URL}/events", json=event, timeout=5)
+    except Exception as exc:
+        logger.error("Failed to send audit event", event_type=event_type, entity_id=entity_id, error=str(exc))
 
 # Метрики Prometheus
 USER_CREATED = Counter('user_created_total', 'Total users created')
@@ -91,11 +117,9 @@ def health_check():
         redis_client.ping()
         
         # Получаем версию сервиса
-        service_version = os.getenv('SERVICE_VERSION', 'v1')
-        
         return jsonify({
             'status': 'healthy',
-            'version': service_version,
+            'version': SERVICE_VERSION,
             'timestamp': datetime.utcnow().isoformat(),
             'database': 'connected',
             'redis': 'connected'
@@ -166,16 +190,21 @@ def create_user():
         
         db.session.add(user)
         db.session.commit()
-        
+
         # Инвалидируем кэш
         redis_client.delete('users:all')
-        
+
         # Обновляем метрики
         USER_CREATED.inc()
         REQUEST_LATENCY.observe(time.time() - start_time)
-        
+
         logger.info("User created", user_id=user.id, username=user.username)
-        
+
+        send_audit_event('user.created', user.id, {
+            'after': user.to_dict(),
+            'version': SERVICE_VERSION
+        })
+
         return jsonify(user.to_dict()), 201
         
     except Exception as e:
@@ -210,22 +239,35 @@ def update_user(user_id):
         data = request.get_json()
         
         # Обновляем поля
+        original = user.to_dict()
+        changes = {}
         for field, value in data.items():
             if hasattr(user, field) and field not in ['id', 'created_at']:
+                current_value = getattr(user, field)
+                if current_value != value:
+                    changes[field] = {'before': current_value, 'after': value}
                 setattr(user, field, value)
-        
+
         user.updated_at = datetime.utcnow()
         db.session.commit()
-        
+
         # Инвалидируем кэш
         redis_client.delete('users:all')
-        
+
         # Обновляем метрики
         USER_UPDATED.inc()
         REQUEST_LATENCY.observe(time.time() - start_time)
-        
+
         logger.info("User updated", user_id=user_id)
-        
+
+        if changes:
+            send_audit_event('user.updated', user_id, {
+                'before': original,
+                'changes': changes,
+                'after': user.to_dict(),
+                'version': SERVICE_VERSION
+            })
+
         return jsonify(user.to_dict()), 200
         
     except Exception as e:
@@ -243,18 +285,26 @@ def delete_user(user_id):
         if not user:
             return jsonify({'error': 'User not found'}), 404
         
+        snapshot = user.to_dict()
+
         db.session.delete(user)
         db.session.commit()
-        
+
         # Инвалидируем кэш
         redis_client.delete('users:all')
-        
+
         # Обновляем метрики
         USER_DELETED.inc()
         REQUEST_LATENCY.observe(time.time() - start_time)
-        
+
         logger.info("User deleted", user_id=user_id)
-        
+
+        send_audit_event('user.deleted', user_id, {
+            'before': snapshot,
+            'status': 'deleted',
+            'version': SERVICE_VERSION
+        })
+
         return jsonify({'message': 'User deleted successfully'}), 200
         
     except Exception as e:
@@ -276,12 +326,22 @@ def login_user(user_id):
         if data.get('password') == user.password_hash:
             user.last_login = datetime.utcnow()
             db.session.commit()
-            
+
+            send_audit_event('user.login', user_id, {
+                'after': user.to_dict(),
+                'status': 'success',
+                'version': SERVICE_VERSION
+            })
+
             return jsonify({
                 'message': 'Login successful',
                 'user': user.to_dict()
             }), 200
         else:
+            send_audit_event('user.login_failed', user_id, {
+                'status': 'invalid_credentials',
+                'version': SERVICE_VERSION
+            })
             return jsonify({'error': 'Invalid credentials'}), 401
         
     except Exception as e:
