@@ -69,6 +69,19 @@ services:
     networks:
       - iot_network
 
+  # MQTT брокер для телеметрии устройств
+  mqtt-broker:
+    image: eclipse-mosquitto:2.0
+    container_name: iot_mqtt_broker
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - mqtt_data:/mosquitto/data
+      - mqtt_log:/mosquitto/log
+    networks:
+      - iot_network
+
   # Nginx для балансировки нагрузки
   nginx:
     image: nginx:alpine
@@ -117,10 +130,15 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
       - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+      - MQTT_BROKER_HOST=mqtt-broker
+      - MQTT_BROKER_PORT=1883
+      - MQTT_TOPIC=iot/devices/+/telemetry
+      - ENABLE_MQTT_LISTENER=true
     depends_on:
       - redis
       - postgres-master
       - rabbitmq
+      - mqtt-broker
     networks:
       - iot_network
 
@@ -134,10 +152,15 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
       - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+      - MQTT_BROKER_HOST=mqtt-broker
+      - MQTT_BROKER_PORT=1883
+      - MQTT_TOPIC=iot/devices/+/telemetry
+      - ENABLE_MQTT_LISTENER=true
     depends_on:
       - redis
       - postgres-master
       - rabbitmq
+      - mqtt-broker
     networks:
       - iot_network
 
@@ -151,10 +174,15 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
       - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+      - MQTT_BROKER_HOST=mqtt-broker
+      - MQTT_BROKER_PORT=1883
+      - MQTT_TOPIC=iot/devices/+/telemetry
+      - ENABLE_MQTT_LISTENER=true
     depends_on:
       - redis
       - postgres-master
       - rabbitmq
+      - mqtt-broker
     networks:
       - iot_network
 
@@ -225,18 +253,36 @@ services:
     networks:
       - iot_network
 
-  # Celery Worker для асинхронных задач
-  celery-worker:
+  # Celery worker для обработки телеметрии устройств
+  device-worker:
     build:
-      context: ./services/celery-worker
+      context: ./services/device-service
       dockerfile: Dockerfile
-    container_name: iot_celery_worker
+    container_name: iot_device_worker
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
     environment:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
       - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+      - ENABLE_MQTT_LISTENER=false
     depends_on:
       - redis
+      - postgres-master
+      - rabbitmq
+    networks:
+      - iot_network
+
+  # Celery worker для обработки событий аудита
+  audit-worker:
+    build:
+      context: ./services/audit-service
+      dockerfile: Dockerfile
+    container_name: iot_audit_worker
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
+    environment:
+      - POSTGRES_URL=postgresql://iot_user:iot_password@postgres-master:5432/iot_system
+      - RABBITMQ_URL=amqp://iot_user:iot_password@rabbitmq:5672/
+    depends_on:
       - postgres-master
       - rabbitmq
     networks:
@@ -294,6 +340,31 @@ services:
     networks:
       - iot_network
 
+  # Сервис автоматического резервного копирования
+  backup-service:
+    build:
+      context: ./services/backup-service
+      dockerfile: Dockerfile
+    container_name: iot_backup_service
+    environment:
+      POSTGRES_HOST: postgres-master
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: iot_system
+      POSTGRES_USER: iot_user
+      POSTGRES_PASSWORD: iot_password
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin123
+      MINIO_BUCKET: iot-backups
+      RETENTION_DAYS: 7
+    volumes:
+      - backups_data:/backups
+    depends_on:
+      - postgres-master
+      - minio
+    networks:
+      - iot_network
+
   # DNS сервер (dnsmasq) для симуляции DNS-балансировки
   dnsmasq:
     image: jpillora/dnsmasq:latest
@@ -332,9 +403,12 @@ volumes:
   postgres_slave_data:
   redis_data:
   rabbitmq_data:
+  mqtt_data:
+  mqtt_log:
   prometheus_data:
   grafana_data:
   minio_data:
+  backups_data:
 
 networks:
   iot_network:

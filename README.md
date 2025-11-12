@@ -12,9 +12,16 @@
 - **База данных PostgreSQL** с репликацией master-slave
 - **Redis** для кэширования
 - **RabbitMQ** для очередей сообщений
+- **Mosquitto (MQTT)** для приема телеметрии
 - **Nginx** для балансировки нагрузки
 - **Prometheus + Grafana** для мониторинга
 - **MinIO** для S3-совместимого хранилища
+- **Backup Service** для автоматического резервного копирования
+
+Подробные теоретические материалы и анализ варианта находятся в:
+
+- [`docs/THEORETICAL_PART.md`](docs/THEORETICAL_PART.md)
+- [`docs/VARIANT_10_IOT.md`](docs/VARIANT_10_IOT.md)
 
 ## Архитектура системы
 
@@ -25,6 +32,7 @@
 - **База данных**: PostgreSQL 15 с репликацией
 - **Кэширование**: Redis 7
 - **Очереди сообщений**: RabbitMQ 3
+- **Протокол телеметрии**: MQTT (Eclipse Mosquitto 2.0)
 - **Микросервисы**: Python (Flask/FastAPI)
 - **Мониторинг**: Prometheus + Grafana
 - **Хранилище**: MinIO (S3-совместимое)
@@ -101,6 +109,18 @@
     - Резервные копии
     - Статические файлы
 
+14. **Backup Service**
+    - Ежечасные бэкапы через `pg_dump`
+    - Хранение дампов в volume `/backups`
+    - Загрузка копий в MinIO
+    - Скрипты восстановления и очистка старых копий
+
+15. **MQTT Broker (Mosquitto)** - порт 1883
+    - Поддержка протокола MQTT 3.1.1
+    - Прием телеметрии от IoT устройств
+    - Персистентное хранение очереди сообщений
+    - Интеграция с Device Service через подписку
+
 ## Установка и запуск
 
 ### Предварительные требования
@@ -171,7 +191,21 @@ RabbitMQ Management: http://localhost:15672
 - Логин: iot_user
 - Пароль: iot_password
 
-#### 5. Настройка MinIO
+#### 5. Настройка MQTT
+
+MQTT брокер доступен по адресу `mqtt://localhost:1883`.
+
+```bash
+# Публикация тестового сообщения телеметрии
+docker-compose exec mqtt-broker mosquitto_pub \
+  -h mqtt-broker -p 1883 \
+  -t "iot/devices/demo-device/telemetry" \
+  -m '{"device_id": "demo-device", "type": "temperature", "value": 21.5, "unit": "C"}'
+```
+
+Device Service автоматически подпишется на топик `iot/devices/+/telemetry` и отправит данные на обработку в Celery.
+
+#### 6. Настройка MinIO
 
 MinIO Console: http://localhost:9001
 - Логин: minioadmin
@@ -254,6 +288,16 @@ POST http://localhost/api/users
 }
 ```
 
+#### Аудит
+
+```bash
+# Получить события аудита для пользователя
+GET http://localhost/api/audit/replay/user/{user_id}
+
+# Прямой вызов сервиса аудита
+GET http://localhost:5000/events/replay/user/{user_id}
+```
+
 ### Проверка здоровья системы
 
 ```bash
@@ -330,26 +374,35 @@ upstream api_gateway {
 
 ### Автоматические бэкапы
 
-Система настроена на ежечасное резервное копирование:
+Контейнер `backup-service` выполняет `pg_dump` каждый час и сохраняет результат в volume `backups_data`, а также загружает копию в MinIO.
 
 ```bash
-# Создание бэкапа
-docker-compose exec postgres-master pg_dump -U iot_user iot_system > backup_$(date +%Y%m%d_%H%M%S).sql
+# Просмотр логов бэкапов
+docker-compose logs -f backup-service
 
-# Восстановление из бэкапа
-docker-compose exec -T postgres-master psql -U iot_user iot_system < backup_file.sql
+# Запуск внепланового бэкапа
+docker-compose exec backup-service /app/backup.sh
+
+# Список доступных дампов
+docker-compose exec backup-service ls /backups
 ```
 
-### Интеграция с MinIO
-
-Бэкапы автоматически загружаются в MinIO:
+### Восстановление из бэкапа
 
 ```bash
-# Создание bucket для бэкапов
-mc mb minio/iot-backups
+# Восстановление из последнего бэкапа
+docker-compose exec backup-service /app/restore.sh
 
-# Загрузка бэкапа
-mc cp backup_file.sql minio/iot-backups/
+# Восстановление из конкретного файла
+docker-compose exec backup-service /app/restore.sh iot_system_20240101_010000.dump
+```
+
+Для имитации сбоя и проверки восстановления используйте скрипт:
+
+```bash
+./scripts/simulate_db_failure.sh
+# После перезапуска master выполните восстановление
+docker-compose exec backup-service /app/restore.sh
 ```
 
 ## Безопасность

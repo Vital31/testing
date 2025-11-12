@@ -279,6 +279,12 @@ async def metrics():
     """Метрики Prometheus"""
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
+
+@app.get("/audit/replay/{entity_type}/{entity_id}")
+async def replay_entity(entity_type: str, entity_id: str):
+    """Восстановить состояние сущности из журнала аудита."""
+    return await forward_request("audit", f"/events/replay/{entity_type}/{entity_id}")
+
 @app.get("/cache/clear")
 async def clear_cache():
     """Очистить кэш Redis"""
